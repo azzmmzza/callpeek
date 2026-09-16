@@ -1,0 +1,25 @@
+# Build output
+bin/
+obj/
+dist/
+
+# User-specific files
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Visual Studio
+.vs/
+
+# NuGet
+packages/
+
+# IDE
+.idea/
+*.swp
+*.swo
+
+# Config
+callpeek.json
+callpeek.example.json

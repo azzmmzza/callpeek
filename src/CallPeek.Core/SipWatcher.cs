@@ -1,0 +1,458 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace CallPeek.Core;
+
+/// <summary>
+/// A SIP endpoint that registers with the PBX purely so the PBX will ring it,
+/// reports who is calling, and NEVER answers.
+///
+/// SAFETY INVARIANT — this class must never send a 2xx final response to an INVITE.
+/// Doing so would connect the call and steal it from the real desk phones. The only
+/// responses we ever send to an INVITE are 100 Trying, 180 Ringing and 487 Request
+/// Terminated. There is deliberately no audio/RTP code anywhere in this project, so
+/// even an accidental answer could not carry media.
+/// </summary>
+public sealed class SipWatcher : IAsyncDisposable
+{
+    private readonly WatcherConfig _cfg;
+    private readonly Action<string> _log;
+
+    private UdpClient? _udp;
+    private IPEndPoint? _serverEndPoint;
+    private IPAddress _localAddress = IPAddress.Loopback;
+    private int _localPort;
+
+    private CancellationTokenSource? _cts;
+    private Task? _receiveLoop;
+    private Task? _registerLoop;
+
+    private readonly string _callIdRegister = NewToken();
+    private readonly string _fromTagRegister = NewToken();
+    private int _registerCSeq;
+    private int _nonceCount;
+
+    // Call-IDs we are currently showing, so retransmitted INVITEs don't re-fire the UI.
+    private readonly HashSet<string> _activeCalls = new(StringComparer.Ordinal);
+    private readonly Lock _sync = new();
+
+    public event EventHandler<CallStartedEventArgs>? CallStarted;
+    public event EventHandler<CallEndedEventArgs>? CallEnded;
+    public event EventHandler<StateChangedEventArgs>? StateChanged;
+
+    public WatcherState State { get; private set; } = WatcherState.Stopped;
+
+    public SipWatcher(WatcherConfig cfg, Action<string>? log = null)
+    {
+        _cfg = cfg;
+        _log = log ?? (_ => { });
+    }
+
+    private static string NewToken() => Guid.NewGuid().ToString("N")[..16];
+
+    private void SetState(WatcherState state, string? detail = null)
+    {
+        State = state;
+        _log($"state -> {state}{(detail is null ? "" : $" ({detail})")}");
+        StateChanged?.Invoke(this, new StateChangedEventArgs(state, detail));
+    }
+
+    public async Task StartAsync(CancellationToken outerToken = default)
+    {
+        _cfg.Validate();
+
+        var addresses = await Dns.GetHostAddressesAsync(_cfg.Server, outerToken);
+        var serverIp = Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork)
+                       ?? throw new InvalidOperationException($"No IPv4 address for {_cfg.Server}");
+        _serverEndPoint = new IPEndPoint(serverIp, _cfg.ServerPort);
+
+        _localAddress = DetermineLocalAddress(serverIp);
+        _udp = new UdpClient(new IPEndPoint(IPAddress.Any, _cfg.LocalPort));
+        _localPort = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
+
+        _log($"bound {_localAddress}:{_localPort}, PBX {_serverEndPoint}");
+
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
+        _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token), _cts.Token);
+        _registerLoop = Task.Run(() => RegisterLoopAsync(_cts.Token), _cts.Token);
+    }
+
+    /// <summary>Finds which local interface address the PBX would see us on.</summary>
+    private static IPAddress DetermineLocalAddress(IPAddress serverIp)
+    {
+        try
+        {
+            using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            probe.Connect(serverIp, 5060);
+            if (probe.LocalEndPoint is IPEndPoint ep) return ep.Address;
+        }
+        catch (SocketException)
+        {
+            // Fall through to the loopback default below.
+        }
+        return IPAddress.Loopback;
+    }
+
+    // ---------------------------------------------------------------- registration
+
+    private async Task RegisterLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                SetState(WatcherState.Registering);
+                await SendRegisterAsync(null, token);
+
+                // Re-register a little before the PBX would expire us.
+                int waitSeconds = Math.Max(30, _cfg.RegisterExpirySeconds - 30);
+                await Task.Delay(TimeSpan.FromSeconds(waitSeconds), token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                SetState(WatcherState.RegistrationFailed, ex.Message);
+                try { await Task.Delay(TimeSpan.FromSeconds(15), token); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+    }
+
+    private async Task SendRegisterAsync(string? authorization, CancellationToken token)
+    {
+        _registerCSeq++;
+
+        string aor = $"sip:{_cfg.Extension}@{_cfg.Server}";
+        var msg = new SipMessage
+        {
+            IsRequest = true,
+            Method = "REGISTER",
+            RequestUri = $"sip:{_cfg.Server}",
+        };
+
+        msg.Add("Via", $"SIP/2.0/UDP {_localAddress}:{_localPort};branch=z9hG4bK{NewToken()};rport");
+        msg.Add("Max-Forwards", "70");
+        msg.Add("From", $"<{aor}>;tag={_fromTagRegister}");
+        msg.Add("To", $"<{aor}>");
+        msg.Add("Call-ID", _callIdRegister);
+        msg.Add("CSeq", $"{_registerCSeq} REGISTER");
+        msg.Add("Contact", $"<sip:{_cfg.Extension}@{_localAddress}:{_localPort}>");
+        msg.Add("Expires", _cfg.RegisterExpirySeconds.ToString());
+        msg.Add("User-Agent", "CallPeek/1.0");
+        if (authorization is not null) msg.Add("Authorization", authorization);
+        msg.Add("Content-Length", "0");
+
+        await SendAsync(msg, token);
+    }
+
+    private async Task HandleRegisterResponseAsync(SipMessage response, CancellationToken token)
+    {
+        switch (response.StatusCode)
+        {
+            case 200:
+                _nonceCount = 0;
+                SetState(WatcherState.Registered);
+                break;
+
+            case 401:
+            case 407:
+            {
+                var headerName = response.StatusCode == 401 ? "WWW-Authenticate" : "Proxy-Authenticate";
+                var header = response.Get(headerName);
+                if (header is null)
+                {
+                    SetState(WatcherState.RegistrationFailed, $"{response.StatusCode} without {headerName}");
+                    return;
+                }
+
+                // Guard against an auth loop if the PBX keeps rejecting our credentials.
+                if (_nonceCount >= 3)
+                {
+                    SetState(WatcherState.RegistrationFailed, "authentication rejected - check extension/password");
+                    _nonceCount = 0;
+                    return;
+                }
+
+                _nonceCount++;
+                var challenge = DigestAuth.ParseChallenge(header);
+                var auth = DigestAuth.BuildResponse(
+                    challenge, _cfg.Extension, _cfg.Password,
+                    "REGISTER", $"sip:{_cfg.Server}", _nonceCount);
+
+                await SendRegisterAsync(auth, token);
+                break;
+            }
+
+            case 403:
+                SetState(WatcherState.RegistrationFailed, "403 Forbidden - extension or password wrong");
+                break;
+
+            case 404:
+                SetState(WatcherState.RegistrationFailed, $"404 Not Found - extension {_cfg.Extension} does not exist on the PBX");
+                break;
+
+            default:
+                if (response.StatusCode >= 400)
+                    SetState(WatcherState.RegistrationFailed, $"{response.StatusCode} {response.ReasonPhrase}");
+                break;
+        }
+    }
+
+    // ---------------------------------------------------------------- receive
+
+    private async Task ReceiveLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                var result = await _udp!.ReceiveAsync(token);
+                var raw = Encoding.UTF8.GetString(result.Buffer);
+                var msg = SipMessage.Parse(raw);
+                if (msg is null) continue;
+
+                _log($"<- {(msg.IsRequest ? $"{msg.Method} {msg.RequestUri}" : $"{msg.StatusCode} {msg.ReasonPhrase}")}");
+
+                if (msg.IsRequest) await HandleRequestAsync(msg, result.RemoteEndPoint, token);
+                else await HandleResponseAsync(msg, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log($"receive error: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task HandleResponseAsync(SipMessage msg, CancellationToken token)
+    {
+        var cseq = msg.Get("CSeq") ?? "";
+        if (cseq.Contains("REGISTER", StringComparison.OrdinalIgnoreCase))
+            await HandleRegisterResponseAsync(msg, token);
+    }
+
+    private async Task HandleRequestAsync(SipMessage msg, IPEndPoint from, CancellationToken token)
+    {
+        switch (msg.Method)
+        {
+            case "INVITE":
+                await HandleInviteAsync(msg, token);
+                break;
+
+            case "CANCEL":
+                // 200 to the CANCEL itself, then 487 to kill the INVITE transaction.
+                await SendResponseAsync(msg, 200, "OK", token);
+                await SendResponseAsync(msg, 487, "Request Terminated", token, asInviteResponse: true);
+                EndCall(msg.Get("Call-ID") ?? "", "cancelled");
+                break;
+
+            case "BYE":
+                // We never answer, so a BYE is unexpected — acknowledge it and clear anyway.
+                await SendResponseAsync(msg, 200, "OK", token);
+                EndCall(msg.Get("Call-ID") ?? "", "ended");
+                break;
+
+            case "ACK":
+                // Acknowledges our 487. Nothing to send.
+                break;
+
+            case "OPTIONS":
+                // Asterisk qualifies endpoints with OPTIONS; failing to answer marks us
+                // Unavailable and the PBX stops ringing us entirely.
+                await SendResponseAsync(msg, 200, "OK", token);
+                break;
+
+            default:
+                await SendResponseAsync(msg, 405, "Method Not Allowed", token);
+                break;
+        }
+    }
+
+    private async Task HandleInviteAsync(SipMessage msg, CancellationToken token)
+    {
+        string callId = msg.Get("Call-ID") ?? NewToken();
+
+        // Always acknowledge, even for a retransmission, so the PBX stops resending.
+        await SendResponseAsync(msg, 100, "Trying", token, asInviteResponse: true);
+        await SendResponseAsync(msg, 180, "Ringing", token, asInviteResponse: true);
+
+        bool isNew;
+        lock (_sync) isNew = _activeCalls.Add(callId);
+        if (!isNew) return;
+
+        var (name, number) = ParseFrom(msg.Get("From") ?? "");
+        var call = new IncomingCall
+        {
+            DisplayName = name,
+            Number = number,
+            CallId = callId,
+        };
+
+        _log($"INCOMING {call.Label} [{callId}]");
+        CallStarted?.Invoke(this, new CallStartedEventArgs(call));
+    }
+
+    private void EndCall(string callId, string reason)
+    {
+        bool existed;
+        lock (_sync) existed = _activeCalls.Remove(callId);
+        if (!existed) return;
+
+        _log($"ENDED [{callId}] {reason}");
+        CallEnded?.Invoke(this, new CallEndedEventArgs(callId, reason));
+    }
+
+    /// <summary>
+    /// Pulls the display name and user part out of a From header, e.g.
+    /// "Hitachi Ltd" &lt;sip:0312345678@192.168.2.79&gt;;tag=abc
+    /// </summary>
+    public static (string Name, string Number) ParseFrom(string header)
+    {
+        if (string.IsNullOrWhiteSpace(header)) return ("", "");
+
+        string name = "";
+        string work = header.Trim();
+
+        // Quoted display name.
+        if (work.StartsWith('"'))
+        {
+            int closing = work.IndexOf('"', 1);
+            if (closing > 0)
+            {
+                name = work[1..closing];
+                work = work[(closing + 1)..].Trim();
+            }
+        }
+        else
+        {
+            // Unquoted display name, everything before '<'.
+            int lt = work.IndexOf('<');
+            if (lt > 0)
+            {
+                name = work[..lt].Trim();
+                work = work[lt..];
+            }
+        }
+
+        // URI, between < > if present.
+        string uri = work;
+        int open = work.IndexOf('<');
+        int close = work.IndexOf('>');
+        if (open >= 0 && close > open) uri = work[(open + 1)..close];
+
+        // Strip scheme, then take the user part before '@'.
+        foreach (var scheme in new[] { "sip:", "sips:", "tel:" })
+        {
+            if (uri.StartsWith(scheme, StringComparison.OrdinalIgnoreCase))
+            {
+                uri = uri[scheme.Length..];
+                break;
+            }
+        }
+
+        int at = uri.IndexOf('@');
+        string number = at >= 0 ? uri[..at] : uri;
+
+        // Drop any URI parameters hanging off the user part.
+        int semi = number.IndexOf(';');
+        if (semi >= 0) number = number[..semi];
+
+        return (name.Trim(), number.Trim());
+    }
+
+    // ---------------------------------------------------------------- send
+
+    private async Task SendResponseAsync(
+        SipMessage request, int code, string reason, CancellationToken token, bool asInviteResponse = false)
+    {
+        var response = new SipMessage
+        {
+            IsRequest = false,
+            StatusCode = code,
+            ReasonPhrase = reason,
+        };
+
+        // Via headers are echoed back in order — they route the response home.
+        foreach (var via in request.GetAll("Via")) response.Add("Via", via);
+
+        response.Add("From", request.Get("From") ?? "");
+
+        // A final/provisional response needs a To tag so the dialog is identifiable.
+        var to = request.Get("To") ?? "";
+        if (!to.Contains(";tag=", StringComparison.OrdinalIgnoreCase) && code > 100)
+            to += $";tag={NewToken()}";
+        response.Add("To", to);
+
+        response.Add("Call-ID", request.Get("Call-ID") ?? "");
+
+        // 487 answers the INVITE transaction, so it must carry the INVITE's CSeq.
+        response.Add("CSeq", asInviteResponse && request.Method == "CANCEL"
+            ? (request.Get("CSeq") ?? "").Replace("CANCEL", "INVITE", StringComparison.OrdinalIgnoreCase)
+            : request.Get("CSeq") ?? "");
+
+        if (code == 180 || code == 100)
+            response.Add("Contact", $"<sip:{_cfg.Extension}@{_localAddress}:{_localPort}>");
+
+        response.Add("User-Agent", "CallPeek/1.0");
+        response.Add("Content-Length", "0");
+
+        await SendAsync(response, token);
+    }
+
+    private async Task SendAsync(SipMessage msg, CancellationToken token)
+    {
+        if (_udp is null || _serverEndPoint is null) return;
+        var bytes = Encoding.UTF8.GetBytes(msg.Serialise());
+        await _udp.SendAsync(bytes, bytes.Length, _serverEndPoint);
+        _log($"-> {(msg.IsRequest ? msg.Method : $"{msg.StatusCode} {msg.ReasonPhrase}")}");
+    }
+
+    // ---------------------------------------------------------------- shutdown
+
+    public async Task StopAsync()
+    {
+        if (_cts is null) return;
+
+        try
+        {
+            // Politely de-register so the PBX stops ringing this PC immediately.
+            _cfg.RegisterExpirySeconds = 0;
+            using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            _registerCSeq++;
+            await SendRegisterAsync(null, quick.Token);
+        }
+        catch
+        {
+            // Best effort only — we are shutting down regardless.
+        }
+
+        await _cts.CancelAsync();
+
+        try
+        {
+            if (_receiveLoop is not null && _registerLoop is not null)
+                await Task.WhenAll(_receiveLoop, _registerLoop).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        catch
+        {
+            // Loops are cancelled; ignore whatever they threw on the way out.
+        }
+
+        _udp?.Dispose();
+        _udp = null;
+        SetState(WatcherState.Stopped);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync();
+        _cts?.Dispose();
+    }
+}

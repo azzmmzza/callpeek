@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>CallPeek.Tray</RootNamespace>
+    <AssemblyName>CallPeek</AssemblyName>
+
+    <!-- Lets this Windows-only project build from Linux/macOS. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>1.0.0</Version>
+    <Product>CallPeek</Product>
+    <Company>pwcom</Company>
+    <AssemblyTitle>CallPeek - PBX caller display</AssemblyTitle>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CallPeek.Core\CallPeek.Core.csproj" />
+  </ItemGroup>
+
+</Project>
