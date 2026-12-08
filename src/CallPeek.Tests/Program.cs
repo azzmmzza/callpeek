@@ -80,7 +80,7 @@ Console.WriteLine("\n=== SIP message round-trip ===");
 Console.WriteLine("\n=== Live exchange against a fake Asterisk ===");
 {
     const string ext = "22";
-    const string pass = "pc1212";
+    const string pass = "test-secret";
 
     using var pbx = new FakePbx(ext, pass);
     pbx.Start();
@@ -167,6 +167,74 @@ Console.WriteLine("\n=== Live exchange against a fake Asterisk ===");
     Check("answers OPTIONS qualify with 200", after > before, $"{before} -> {after}");
 
     await watcher.StopAsync();
+    var lastRegister = pbx.Snapshot().Last(m => m.IsRequest && m.Method == "REGISTER");
+    Check("stopping sends an authenticated de-register",
+        lastRegister.Get("Expires") == "0" && lastRegister.Get("Authorization") is not null);
+    Check("stopping leaves the config untouched", cfg.RegisterExpirySeconds == 60);
+}
+
+Console.WriteLine("\n=== Registration failures ===");
+{
+    async Task<StateChangedEventArgs?> FirstFailure(WatcherConfig c)
+    {
+        var failure = new TaskCompletionSource<StateChangedEventArgs>();
+        await using var w = new SipWatcher(c) { ResponseTimeout = TimeSpan.FromMilliseconds(400) };
+        w.StateChanged += (_, e) =>
+        {
+            if (e.State == WatcherState.RegistrationFailed) failure.TrySetResult(e);
+        };
+        await w.StartAsync();
+        return await Task.WhenAny(failure.Task, Task.Delay(4000)) == failure.Task ? failure.Task.Result : null;
+    }
+
+    using var pbx = new FakePbx("22", "right");
+    pbx.Start();
+    var wrong = await FirstFailure(new WatcherConfig
+        { Server = "127.0.0.1", ServerPort = pbx.Port, Extension = "22", Password = "wrong", LocalPort = 0 });
+    Check("wrong password is reported", wrong?.Detail?.Contains("password") == true, $"got '{wrong?.Detail}'");
+
+    // Bound but silent: what a powered-off or firewalled PBX looks like.
+    using var silent = new System.Net.Sockets.UdpClient(
+        new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+    int silentPort = ((System.Net.IPEndPoint)silent.Client.LocalEndPoint!).Port;
+    var none = await FirstFailure(new WatcherConfig
+        { Server = "127.0.0.1", ServerPort = silentPort, Extension = "22", Password = "x", LocalPort = 0 });
+    Check("silent PBX is reported", none?.Detail?.Contains("No answer") == true, $"got '{none?.Detail}'");
+
+    // PBX comes up after we do, as when Windows starts us before the network is ready.
+    silent.Dispose();
+    var lateCfg = new WatcherConfig
+        { Server = "127.0.0.1", ServerPort = silentPort, Extension = "22", Password = "right", LocalPort = 0 };
+    await using var late = new SipWatcher(lateCfg)
+    {
+        ResponseTimeout = TimeSpan.FromMilliseconds(200),
+        RetryDelay = TimeSpan.FromMilliseconds(200),
+    };
+    await late.StartAsync();
+    await Task.Delay(500);
+    using var latePbx = new FakePbx("22", "right", silentPort);
+    latePbx.Start();
+    for (int i = 0; i < 40 && late.State != WatcherState.Registered; i++) await Task.Delay(50);
+    Check("recovers when the PBX appears later", late.State == WatcherState.Registered, $"state={late.State}");
+}
+
+Console.WriteLine("\n=== Config file ===");
+{
+    var dir = Directory.CreateTempSubdirectory("callpeek-test").FullName;
+    var path = Path.Combine(dir, "sub", "callpeek.json");
+    var saved = new WatcherConfig { Extension = "23", Password = "a\"b\\c", ShowBanner = false };
+    saved.Save(path);
+    var loaded = WatcherConfig.Load(path);
+    Check("save and load round-trip",
+        loaded.Extension == "23" && loaded.Password == saved.Password && !loaded.ShowBanner);
+    Check("keys keep the documented camelCase", File.ReadAllText(path).Contains("\"serverPort\""));
+
+    File.WriteAllText(path, "{ \"server\": \"10.0.0.1\" }");
+    Check("incomplete file can still be read", WatcherConfig.Read(path).Server == "10.0.0.1");
+    bool threw = false;
+    try { WatcherConfig.Load(path); } catch (InvalidDataException) { threw = true; }
+    Check("incomplete file does not validate", threw);
+    Directory.Delete(dir, recursive: true);
 }
 
 Console.WriteLine($"\n{passed} passed, {failed} failed\n");

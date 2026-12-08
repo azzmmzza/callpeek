@@ -5,25 +5,32 @@ using CallPeek.Core;
 namespace CallPeek.Tray;
 
 /// <summary>Owns the tray icon, the banner and the lifetime of the SIP watcher.</summary>
-public sealed class TrayApp : ApplicationContext
+internal sealed class TrayApp : ApplicationContext
 {
-    private readonly WatcherConfig _cfg;
-    private readonly SipWatcher _watcher;
+    private readonly string _configPath;
+    private readonly bool _isPortable;
+    private readonly List<IDisposable> _signals = [];
+    private WatcherConfig _cfg;
+    private SipWatcher? _watcher;
+    private SettingsForm? _settings;
+    private (string Text, Color Colour) _status = ("Starting…", StatusColours.Neutral);
+    private bool _quitting;
     private readonly NotifyIcon _tray;
     private readonly BannerForm _banner;
     private readonly ToolStripMenuItem _statusItem;
-    private readonly Action<string> _log;
 
     // A hidden window gives us a reliable handle to marshal watcher events onto the UI thread.
     private readonly Form _pump;
 
     private Icon? _currentIcon;
     private int _liveCalls;
+    private object? _failedWatcher;
 
-    public TrayApp(WatcherConfig cfg, Action<string> log)
+    public TrayApp(WatcherConfig cfg, string configPath, bool isPortable, string? problem)
     {
         _cfg = cfg;
-        _log = log;
+        _configPath = configPath;
+        _isPortable = isPortable;
 
         _pump = new Form
         {
@@ -44,6 +51,7 @@ public sealed class TrayApp : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Settings…", null, (_, _) => ShowSettings());
         menu.Items.Add("Open log folder", null, (_, _) => OpenLogFolder());
         menu.Items.Add("About CallPeek", null, (_, _) => ShowAbout());
         menu.Items.Add(new ToolStripSeparator());
@@ -57,35 +65,115 @@ public sealed class TrayApp : ApplicationContext
         };
         SetIcon(TrayIcons.Offline, filled: false);
 
-        _tray.DoubleClick += (_, _) => ShowAbout();
+        _tray.DoubleClick += (_, _) => ShowSettings();
 
-        _watcher = new SipWatcher(cfg, log);
-        _watcher.StateChanged += OnStateChanged;
-        _watcher.CallStarted += OnCallStarted;
-        _watcher.CallEnded += OnCallEnded;
+        _signals.Add(InstanceSignals.Listen(InstanceSignals.ShowSettings, () => OnUi(ShowSettings)));
+        _signals.Add(InstanceSignals.Listen(InstanceSignals.Quit, () => OnUi(QuitAsync)));
+
+        try
+        {
+            if (problem is not null) throw new InvalidDataException(problem);
+            cfg.Validate();
+        }
+        catch (InvalidDataException ex)
+        {
+            // Nothing to connect with yet, so ask for it, even when started in the background.
+            ShowFailure(ex.Message);
+            ShowSettings();
+            return;
+        }
 
         _ = StartWatcherAsync();
     }
 
+    // ---------------------------------------------------------------- settings
+
+    public void ShowSettings()
+    {
+        if (_quitting) return;
+        if (_settings is null)
+        {
+            _settings = new SettingsForm(
+                "CallPeek settings",
+                "You can close this window. CallPeek keeps running next to the clock.",
+                "Save",
+                _cfg,
+                _isPortable ? null : Installer.StartsWithWindows(),
+                ApplySettingsAsync);
+            _settings.FormClosed += (_, _) => _settings = null;
+            _settings.SetStatus(_status.Text, _status.Colour);
+            _settings.Show();
+        }
+        _settings.Activate();
+    }
+
+    private async Task ApplySettingsAsync(WatcherConfig cfg, bool startWithWindows)
+    {
+        cfg.Save(_configPath);
+        if (!_isPortable) Installer.SetStartWithWindows(startWithWindows);
+
+        await StopWatcherAsync();
+        if (_quitting) return;
+
+        _cfg = cfg;
+        Logging.Init(cfg.LogToFile);
+        Logging.Write("settings saved, reconnecting");
+        await StartWatcherAsync();
+    }
+
+    // ---------------------------------------------------------------- watcher
+
     private async Task StartWatcherAsync()
     {
+        Logging.Write($"extension {_cfg.Extension} -> {_cfg.Server}:{_cfg.ServerPort}");
+
+        var watcher = new SipWatcher(_cfg, Logging.Write);
+        watcher.StateChanged += OnStateChanged;
+        watcher.CallStarted += OnCallStarted;
+        watcher.CallEnded += OnCallEnded;
+        _watcher = watcher;
+
         try
         {
-            await _watcher.StartAsync();
+            await watcher.StartAsync();
         }
         catch (Exception ex)
         {
-            _log($"start failed: {ex}");
-            OnUi(() =>
-            {
-                SetIcon(TrayIcons.Error, filled: true);
-                _statusItem.Text = "Failed to start";
-                _tray.Text = Trim($"CallPeek — {ex.Message}");
-                MessageBox.Show(
-                    $"CallPeek could not start:\n\n{ex.Message}",
-                    "CallPeek", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            });
+            Logging.Write($"start failed: {ex}");
+            ShowFailure(ex.Message);
         }
+    }
+
+    private async Task StopWatcherAsync()
+    {
+        var old = _watcher;
+        _watcher = null;   // Its remaining events are ignored from here on.
+        _liveCalls = 0;
+        _banner.Hide();
+        if (old is null) return;
+
+        try
+        {
+            await old.StopAsync();
+        }
+        catch (Exception ex)
+        {
+            Logging.Write($"shutdown error: {ex.Message}");
+        }
+    }
+
+    private void SetStatus(string text, Color colour)
+    {
+        _status = (text, colour);
+        _statusItem.Text = text;
+        _settings?.SetStatus(text, colour);
+        if (_liveCalls == 0) _tray.Text = Trim($"CallPeek — {text}");
+    }
+
+    private void ShowFailure(string reason)
+    {
+        if (_liveCalls == 0) SetIcon(TrayIcons.Error, filled: true);
+        SetStatus(reason, StatusColours.Bad);
     }
 
     /// <summary>Marshals onto the UI thread — watcher events arrive on background threads.</summary>
@@ -118,50 +206,46 @@ public sealed class TrayApp : ApplicationContext
 
     private void OnStateChanged(object? sender, StateChangedEventArgs e) => OnUi(() =>
     {
-        // A live call owns the icon colour; don't overwrite it with registration state.
-        if (_liveCalls > 0) return;
+        if (sender != _watcher) return;
 
         switch (e.State)
         {
             case WatcherState.Registered:
-                SetIcon(TrayIcons.Online, filled: false);
-                _statusItem.Text = $"Registered as {_cfg.Extension}";
-                _tray.Text = Trim($"CallPeek — registered as {_cfg.Extension}");
+                if (_liveCalls == 0) SetIcon(TrayIcons.Online, filled: false);
+                SetStatus($"Connected as extension {_cfg.Extension}", StatusColours.Good);
                 break;
 
             case WatcherState.Registering:
-                SetIcon(TrayIcons.Offline, filled: false);
-                _statusItem.Text = "Registering…";
-                _tray.Text = "CallPeek — registering";
+                // While retrying, keep showing why the last attempt failed.
+                if (_status.Colour == StatusColours.Bad && _failedWatcher == sender) break;
+                if (_liveCalls == 0) SetIcon(TrayIcons.Offline, filled: false);
+                SetStatus("Connecting…", StatusColours.Neutral);
                 break;
 
             case WatcherState.RegistrationFailed:
-                SetIcon(TrayIcons.Error, filled: true);
-                _statusItem.Text = $"Not registered: {e.Detail}";
-                _tray.Text = Trim($"CallPeek — {e.Detail}");
-                break;
-
-            case WatcherState.Stopped:
-                SetIcon(TrayIcons.Offline, filled: false);
-                _statusItem.Text = "Stopped";
-                _tray.Text = "CallPeek — stopped";
+                _failedWatcher = sender;
+                ShowFailure(e.Detail ?? "Not connected");
                 break;
         }
     });
 
     private void OnCallStarted(object? sender, CallStartedEventArgs e) => OnUi(() =>
     {
+        if (sender != _watcher) return;
         _liveCalls++;
         SetIcon(TrayIcons.Accent, filled: true);
 
         var label = e.Call.Label;
         _tray.Text = Trim($"CallPeek — {label}");
 
-        var subtitle = string.IsNullOrWhiteSpace(e.Call.DisplayName)
-            ? $"Ringing since {e.Call.ArrivedAt:HH:mm:ss}"
-            : $"{e.Call.Number}   ·   ringing since {e.Call.ArrivedAt:HH:mm:ss}";
+        // The card has a line for each, so the number is not repeated after the name.
+        var name = e.Call.DisplayName.Trim();
+        bool hasBoth = name.Length > 0 && e.Call.Number.Length > 0 && name != e.Call.Number;
+        var subtitle = hasBoth
+            ? $"{e.Call.Number}   ·   ringing since {e.Call.ArrivedAt:HH:mm:ss}"
+            : $"Ringing since {e.Call.ArrivedAt:HH:mm:ss}";
 
-        if (_cfg.ShowBanner) _banner.ShowCall(label, subtitle);
+        if (_cfg.ShowBanner) _banner.ShowCall(hasBoth ? name : label, subtitle);
 
         _tray.BalloonTipTitle = "Incoming call";
         _tray.BalloonTipText = label;
@@ -171,6 +255,7 @@ public sealed class TrayApp : ApplicationContext
 
     private void OnCallEnded(object? sender, CallEndedEventArgs e) => OnUi(() =>
     {
+        if (sender != _watcher) return;
         _liveCalls = Math.Max(0, _liveCalls - 1);
         if (_liveCalls > 0) return;
 
@@ -180,14 +265,13 @@ public sealed class TrayApp : ApplicationContext
         {
             timer.Stop();
             timer.Dispose();
-            if (_liveCalls > 0) return;
+            if (_liveCalls > 0 || _quitting) return;
 
             _banner.Hide();
-            bool registered = _watcher.State == WatcherState.Registered;
-            SetIcon(registered ? TrayIcons.Online : TrayIcons.Offline, filled: false);
-            _tray.Text = Trim(registered
-                ? $"CallPeek — registered as {_cfg.Extension}"
-                : "CallPeek — not registered");
+            bool failed = _status.Colour == StatusColours.Bad;
+            bool online = _status.Colour == StatusColours.Good;
+            SetIcon(failed ? TrayIcons.Error : online ? TrayIcons.Online : TrayIcons.Offline, filled: failed);
+            _tray.Text = Trim($"CallPeek — {_status.Text}");
         };
         timer.Start();
     });
@@ -214,28 +298,24 @@ public sealed class TrayApp : ApplicationContext
     private void ShowAbout() =>
         MessageBox.Show(
             $"""
-            CallPeek 1.0
+            CallPeek {Application.ProductVersion.Split('+')[0]}
 
             Shows who is calling. It cannot answer, hang up or dial —
             there is no audio code in this program at all.
 
             Extension : {_cfg.Extension}
             PBX       : {_cfg.Server}:{_cfg.ServerPort}
-            Status    : {_watcher.State}
+            Status    : {_status.Text}
             """,
             "About CallPeek", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private async void QuitAsync()
     {
+        if (_quitting) return;
+        _quitting = true;
         _tray.Visible = false;
-        try
-        {
-            await _watcher.StopAsync();
-        }
-        catch (Exception ex)
-        {
-            _log($"shutdown error: {ex.Message}");
-        }
+        _settings?.Hide();
+        await StopWatcherAsync();
         ExitThread();
     }
 
@@ -243,6 +323,8 @@ public sealed class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            foreach (var signal in _signals) signal.Dispose();
+            _settings?.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
             _currentIcon?.Dispose();

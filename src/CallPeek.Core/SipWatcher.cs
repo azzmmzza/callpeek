@@ -20,13 +20,19 @@ public sealed class SipWatcher : IAsyncDisposable
     private readonly Action<string> _log;
 
     private UdpClient? _udp;
-    private IPEndPoint? _serverEndPoint;
+    private volatile IPEndPoint? _serverEndPoint;
     private IPAddress _localAddress = IPAddress.Loopback;
     private int _localPort;
 
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _registerCts;
     private Task? _receiveLoop;
     private Task? _registerLoop;
+    private Task? _keepAliveLoop;
+
+    // Completed by the receive loop with the PBX's verdict on the REGISTER in flight.
+    private volatile TaskCompletionSource<bool>? _registerOutcome;
+    private volatile bool _stopping;
 
     private readonly string _callIdRegister = NewToken();
     private readonly string _fromTagRegister = NewToken();
@@ -43,6 +49,19 @@ public sealed class SipWatcher : IAsyncDisposable
 
     public WatcherState State { get; private set; } = WatcherState.Stopped;
 
+    /// <summary>How long to wait for the PBX to answer a REGISTER.</summary>
+    public TimeSpan ResponseTimeout { get; init; } = TimeSpan.FromSeconds(8);
+
+    /// <summary>Pause before trying again when the PBX could not be reached.</summary>
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// How often to send an empty keep-alive. Windows Firewall lets the PBX reach us only
+    /// while it remembers our own outbound traffic, so regular packets avoid needing an
+    /// inbound firewall rule, which would take administrator rights to add.
+    /// </summary>
+    public TimeSpan KeepAliveInterval { get; init; } = TimeSpan.FromSeconds(20);
+
     public SipWatcher(WatcherConfig cfg, Action<string>? log = null)
     {
         _cfg = cfg;
@@ -58,24 +77,46 @@ public sealed class SipWatcher : IAsyncDisposable
         StateChanged?.Invoke(this, new StateChangedEventArgs(state, detail));
     }
 
-    public async Task StartAsync(CancellationToken outerToken = default)
+    public Task StartAsync(CancellationToken outerToken = default)
     {
         _cfg.Validate();
 
-        var addresses = await Dns.GetHostAddressesAsync(_cfg.Server, outerToken);
-        var serverIp = Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork)
-                       ?? throw new InvalidOperationException($"No IPv4 address for {_cfg.Server}");
-        _serverEndPoint = new IPEndPoint(serverIp, _cfg.ServerPort);
-
-        _localAddress = DetermineLocalAddress(serverIp);
-        _udp = new UdpClient(new IPEndPoint(IPAddress.Any, _cfg.LocalPort));
+        try
+        {
+            _udp = new UdpClient(new IPEndPoint(IPAddress.Any, _cfg.LocalPort));
+        }
+        catch (SocketException ex) when (
+            ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+        {
+            throw new InvalidOperationException(
+                $"Local port {_cfg.LocalPort} is in use by another program. Choose a different local port.", ex);
+        }
         _localPort = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
 
-        _log($"bound {_localAddress}:{_localPort}, PBX {_serverEndPoint}");
-
         _cts = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
-        _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token), _cts.Token);
-        _registerLoop = Task.Run(() => RegisterLoopAsync(_cts.Token), _cts.Token);
+        _registerCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+        _registerLoop = Task.Run(() => RegisterLoopAsync(_registerCts.Token));
+        _keepAliveLoop = Task.Run(() => KeepAliveLoopAsync(_cts.Token));
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Runs before every registration rather than once at start: at login the network is
+    /// often not up yet, and a laptop can change address while we are running.
+    /// </summary>
+    private async Task ResolveAddressesAsync(CancellationToken token)
+    {
+        var addresses = await Dns.GetHostAddressesAsync(_cfg.Server, token);
+        var serverIp = Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork)
+                       ?? throw new InvalidOperationException($"No IPv4 address for {_cfg.Server}");
+        var local = DetermineLocalAddress(serverIp);
+
+        if (!local.Equals(_localAddress) || !serverIp.Equals(_serverEndPoint?.Address))
+            _log($"using {local}:{_localPort}, PBX {serverIp}:{_cfg.ServerPort}");
+
+        _localAddress = local;
+        _serverEndPoint = new IPEndPoint(serverIp, _cfg.ServerPort);
     }
 
     /// <summary>Finds which local interface address the PBX would see us on.</summary>
@@ -102,12 +143,56 @@ public sealed class SipWatcher : IAsyncDisposable
         {
             try
             {
-                SetState(WatcherState.Registering);
+                // A routine refresh stays "Registered" unless it actually fails.
+                if (State != WatcherState.Registered) SetState(WatcherState.Registering);
+
+                await ResolveAddressesAsync(token);
+
+                var outcome = NewOutcome();
+                _nonceCount = 0;
                 await SendRegisterAsync(null, token);
 
-                // Re-register a little before the PBX would expire us.
+                try
+                {
+                    await outcome.Task.WaitAsync(ResponseTimeout, token);
+                }
+                catch (TimeoutException)
+                {
+                    throw new TimeoutException(
+                        $"No answer from the PBX at {_cfg.Server}:{_cfg.ServerPort}");
+                }
+
+                // Re-register a little before the PBX would expire us. A rejection waits just
+                // as long: hammering with bad credentials could get this PC banned.
                 int waitSeconds = Math.Max(30, _cfg.RegisterExpirySeconds - 30);
                 await Task.Delay(TimeSpan.FromSeconds(waitSeconds), token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                SetState(WatcherState.RegistrationFailed, ex.Message);
+                try { await Task.Delay(RetryDelay, token); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+    }
+
+    private TaskCompletionSource<bool> NewOutcome() =>
+        _registerOutcome = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private async Task KeepAliveLoopAsync(CancellationToken token)
+    {
+        var packet = "\r\n\r\n"u8.ToArray();
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(KeepAliveInterval, token);
+                if (_udp is { } udp && _serverEndPoint is { } server)
+                    await udp.SendAsync(packet, server, token);
             }
             catch (OperationCanceledException)
             {
@@ -115,9 +200,7 @@ public sealed class SipWatcher : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                SetState(WatcherState.RegistrationFailed, ex.Message);
-                try { await Task.Delay(TimeSpan.FromSeconds(15), token); }
-                catch (OperationCanceledException) { return; }
+                _log($"keep-alive failed: {ex.Message}");
             }
         }
     }
@@ -141,7 +224,8 @@ public sealed class SipWatcher : IAsyncDisposable
         msg.Add("Call-ID", _callIdRegister);
         msg.Add("CSeq", $"{_registerCSeq} REGISTER");
         msg.Add("Contact", $"<sip:{_cfg.Extension}@{_localAddress}:{_localPort}>");
-        msg.Add("Expires", _cfg.RegisterExpirySeconds.ToString());
+        // Expires 0 means de-register.
+        msg.Add("Expires", (_stopping ? 0 : _cfg.RegisterExpirySeconds).ToString());
         msg.Add("User-Agent", "CallPeek/1.0");
         if (authorization is not null) msg.Add("Authorization", authorization);
         msg.Add("Content-Length", "0");
@@ -155,7 +239,8 @@ public sealed class SipWatcher : IAsyncDisposable
         {
             case 200:
                 _nonceCount = 0;
-                SetState(WatcherState.Registered);
+                if (!_stopping) SetState(WatcherState.Registered);
+                _registerOutcome?.TrySetResult(true);
                 break;
 
             case 401:
@@ -165,14 +250,14 @@ public sealed class SipWatcher : IAsyncDisposable
                 var header = response.Get(headerName);
                 if (header is null)
                 {
-                    SetState(WatcherState.RegistrationFailed, $"{response.StatusCode} without {headerName}");
+                    RegistrationRejected($"{response.StatusCode} without {headerName}");
                     return;
                 }
 
                 // Guard against an auth loop if the PBX keeps rejecting our credentials.
                 if (_nonceCount >= 3)
                 {
-                    SetState(WatcherState.RegistrationFailed, "authentication rejected - check extension/password");
+                    RegistrationRejected("Wrong extension or password");
                     _nonceCount = 0;
                     return;
                 }
@@ -188,18 +273,24 @@ public sealed class SipWatcher : IAsyncDisposable
             }
 
             case 403:
-                SetState(WatcherState.RegistrationFailed, "403 Forbidden - extension or password wrong");
+                RegistrationRejected("Wrong extension or password (403)");
                 break;
 
             case 404:
-                SetState(WatcherState.RegistrationFailed, $"404 Not Found - extension {_cfg.Extension} does not exist on the PBX");
+                RegistrationRejected($"Extension {_cfg.Extension} does not exist on the PBX (404)");
                 break;
 
             default:
                 if (response.StatusCode >= 400)
-                    SetState(WatcherState.RegistrationFailed, $"{response.StatusCode} {response.ReasonPhrase}");
+                    RegistrationRejected($"{response.StatusCode} {response.ReasonPhrase}");
                 break;
         }
+    }
+
+    private void RegistrationRejected(string reason)
+    {
+        if (!_stopping) SetState(WatcherState.RegistrationFailed, reason);
+        _registerOutcome?.TrySetResult(false);
     }
 
     // ---------------------------------------------------------------- receive
@@ -420,13 +511,21 @@ public sealed class SipWatcher : IAsyncDisposable
     {
         if (_cts is null) return;
 
+        _stopping = true;
         try
         {
-            // Politely de-register so the PBX stops ringing this PC immediately.
-            _cfg.RegisterExpirySeconds = 0;
-            using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            _registerCSeq++;
-            await SendRegisterAsync(null, quick.Token);
+            // Politely de-register so the PBX stops ringing this PC immediately. The PBX
+            // challenges this too, so keep receiving until it confirms.
+            await _registerCts!.CancelAsync();
+            if (_registerLoop is not null) await _registerLoop.WaitAsync(TimeSpan.FromSeconds(1));
+
+            if (State == WatcherState.Registered)
+            {
+                var outcome = NewOutcome();
+                _nonceCount = 0;
+                await SendRegisterAsync(null, _cts.Token);
+                await outcome.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            }
         }
         catch
         {
@@ -437,8 +536,8 @@ public sealed class SipWatcher : IAsyncDisposable
 
         try
         {
-            if (_receiveLoop is not null && _registerLoop is not null)
-                await Task.WhenAll(_receiveLoop, _registerLoop).WaitAsync(TimeSpan.FromSeconds(3));
+            if (_receiveLoop is not null && _keepAliveLoop is not null)
+                await Task.WhenAll(_receiveLoop, _keepAliveLoop).WaitAsync(TimeSpan.FromSeconds(3));
         }
         catch
         {
@@ -447,12 +546,14 @@ public sealed class SipWatcher : IAsyncDisposable
 
         _udp?.Dispose();
         _udp = null;
+        _registerCts?.Dispose();
+        _cts.Dispose();
+        _cts = null;
         SetState(WatcherState.Stopped);
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync();
-        _cts?.Dispose();
     }
 }

@@ -33,36 +33,59 @@ public sealed class WatcherConfig
     private static readonly JsonSerializerOptions Options = new()
     {
         PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.Never,
     };
 
+    /// <summary>Reads and validates; throws if the file cannot be used as it is.</summary>
     public static WatcherConfig Load(string path)
     {
-        if (!File.Exists(path))
-            throw new FileNotFoundException(
-                $"Config file not found: {path}\n" +
-                "Copy callpeek.example.json next to the executable as callpeek.json and fill in your extension.");
-
-        var json = File.ReadAllText(path);
-        var cfg = JsonSerializer.Deserialize<WatcherConfig>(json, Options)
-                  ?? throw new InvalidDataException($"Could not parse {path}");
+        var cfg = Read(path);
         cfg.Validate();
         return cfg;
     }
 
-    public void Save(string path) =>
-        File.WriteAllText(path, JsonSerializer.Serialize(this, Options));
+    /// <summary>Reads without validating, so a half-filled file can still pre-fill the settings window.</summary>
+    public static WatcherConfig Read(string path)
+    {
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Config file not found: {path}");
 
+        return JsonSerializer.Deserialize<WatcherConfig>(File.ReadAllText(path), Options)
+               ?? throw new InvalidDataException($"Could not parse {path}");
+    }
+
+    public WatcherConfig Clone() => (WatcherConfig)MemberwiseClone();
+
+    /// <summary>Writes via a temporary file so a crash mid-write cannot leave a broken config.</summary>
+    public void Save(string path)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        Directory.CreateDirectory(dir);
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, JsonSerializer.Serialize(this, Options));
+        File.Move(temp, path, overwrite: true);
+    }
+
+    /// <summary>Messages are shown to the user as they are, so they name the field, not the JSON key.</summary>
     public void Validate()
     {
-        if (string.IsNullOrWhiteSpace(Server))
-            throw new InvalidDataException("Config: 'server' must be set.");
         if (string.IsNullOrWhiteSpace(Extension))
-            throw new InvalidDataException("Config: 'extension' must be set (e.g. \"22\").");
+            throw new InvalidDataException("Enter this PC's extension number.");
+        if (Extension.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
+            throw new InvalidDataException("The extension can only contain letters, digits, '-', '_' and '.'.");
         if (string.IsNullOrWhiteSpace(Password))
-            throw new InvalidDataException("Config: 'password' must be set.");
+            throw new InvalidDataException("Enter the password for this extension.");
+        if (string.IsNullOrWhiteSpace(Server))
+            throw new InvalidDataException("Enter the PBX address.");
+        if (Uri.CheckHostName(Server) is not (UriHostNameType.IPv4 or UriHostNameType.Dns))
+            throw new InvalidDataException("The PBX address must be an IP address or host name, such as 192.168.2.79.");
+        if (ServerPort is < 1 or > 65535)
+            throw new InvalidDataException("The PBX port must be between 1 and 65535.");
+        if (LocalPort is < 0 or > 65535)
+            throw new InvalidDataException("The local port must be between 0 and 65535.");
         if (RegisterExpirySeconds < 30)
-            throw new InvalidDataException("Config: 'registerExpirySeconds' must be at least 30.");
+            throw new InvalidDataException("The registration time must be at least 30 seconds.");
     }
 }

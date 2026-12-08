@@ -56,7 +56,8 @@ Console.CancelKeyPress += (_, e) =>
 
 try
 {
-    await watcher.StartAsync(stop.Token);
+    // Not stop.Token: StopAsync still needs the watcher running to de-register.
+    await watcher.StartAsync();
     await Task.Delay(Timeout.Infinite, stop.Token);
 }
 catch (OperationCanceledException)
