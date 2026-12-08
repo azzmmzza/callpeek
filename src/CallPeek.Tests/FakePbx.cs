@@ -23,6 +23,12 @@ public sealed class FakePbx : IDisposable
     public List<SipMessage> Received { get; } = new();
     private readonly Lock _sync = new();
 
+    /// <summary>False accepts any REGISTER without a challenge, like an extension with no password.</summary>
+    public bool RequireAuth { get; init; } = true;
+
+    /// <summary>Shorter registrations are refused with 423, as the NTT home gateway does.</summary>
+    public int MinExpires { get; init; }
+
     public bool RegisterAuthenticated { get; private set; }
     public bool DigestWasCorrect { get; private set; }
 
@@ -62,6 +68,26 @@ public sealed class FakePbx : IDisposable
 
     private async Task HandleRegisterAsync(SipMessage reg, IPEndPoint from)
     {
+        int expires = int.Parse(reg.Get("Expires") ?? "0");
+        if (expires > 0 && expires < MinExpires)
+        {
+            var tooBrief = new SipMessage { IsRequest = false, StatusCode = 423, ReasonPhrase = "Interval Too Brief" };
+            CopyDialog(reg, tooBrief);
+            tooBrief.Add("Min-Expires", MinExpires.ToString());
+            tooBrief.Add("Content-Length", "0");
+            await SendAsync(tooBrief, from);
+            return;
+        }
+
+        if (!RequireAuth)
+        {
+            var accepted = new SipMessage { IsRequest = false, StatusCode = 200, ReasonPhrase = "OK" };
+            CopyDialog(reg, accepted);
+            accepted.Add("Content-Length", "0");
+            await SendAsync(accepted, from);
+            return;
+        }
+
         var auth = reg.Get("Authorization");
 
         if (auth is null)

@@ -193,6 +193,23 @@ Console.WriteLine("\n=== Registration failures ===");
         { Server = "127.0.0.1", ServerPort = pbx.Port, Extension = "22", Password = "wrong", LocalPort = 0 });
     Check("wrong password is reported", wrong?.Detail?.Contains("password") == true, $"got '{wrong?.Detail}'");
 
+    var missing = await FirstFailure(new WatcherConfig
+        { Server = "127.0.0.1", ServerPort = pbx.Port, Extension = "22", Password = "", LocalPort = 0 });
+    Check("missing password is reported", missing?.Detail?.Contains("asks for a password") == true,
+        $"got '{missing?.Detail}'");
+
+    using (var open = new FakePbx("77", "") { RequireAuth = false, MinExpires = 1800 })
+    {
+        open.Start();
+        await using var w = new SipWatcher(new WatcherConfig
+            { Server = "127.0.0.1", ServerPort = open.Port, Extension = "77", Password = "", LocalPort = 0 });
+        await w.StartAsync();
+        for (int i = 0; i < 40 && w.State != WatcherState.Registered; i++) await Task.Delay(50);
+        Check("extension without a password registers", w.State == WatcherState.Registered, $"state={w.State}");
+        Check("asks for a longer registration when the PBX requires it",
+            open.Snapshot().Last(m => m.Method == "REGISTER").Get("Expires") == "1800");
+    }
+
     // Bound but silent: what a powered-off or firewalled PBX looks like.
     using var silent = new System.Net.Sockets.UdpClient(
         new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));

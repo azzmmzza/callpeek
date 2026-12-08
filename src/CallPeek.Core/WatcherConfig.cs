@@ -13,6 +13,7 @@ public sealed class WatcherConfig
     /// <summary>This PC's own extension. Must exist on the PBX and be in the ring group to receive calls.</summary>
     public string Extension { get; set; } = "";
 
+    /// <summary>Empty for an extension that registers without authentication.</summary>
     public string Password { get; set; } = "";
 
     /// <summary>Local UDP port to bind. 0 picks a free one, but a fixed port is friendlier to firewall rules.</summary>
@@ -75,8 +76,6 @@ public sealed class WatcherConfig
             throw new InvalidDataException("Enter this PC's extension number.");
         if (Extension.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
             throw new InvalidDataException("The extension can only contain letters, digits, '-', '_' and '.'.");
-        if (string.IsNullOrWhiteSpace(Password))
-            throw new InvalidDataException("Enter the password for this extension.");
         if (string.IsNullOrWhiteSpace(Server))
             throw new InvalidDataException("Enter the PBX address.");
         if (Uri.CheckHostName(Server) is not (UriHostNameType.IPv4 or UriHostNameType.Dns))

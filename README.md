@@ -149,6 +149,9 @@ menu. **Save** reconnects straight away; no restart is needed.
 
 - **Extension** must be unique per PC. Two PCs sharing one extension will fight over the
   registration and calls will show on only one of them.
+- **Password** can be empty if the extension has none.
+- **Renew login** (advanced) is raised automatically if the server requires a longer time; the
+  NTT home gateway insists on 3600 seconds.
 - **Local port** (advanced) only needs changing if another program uses 5062.
 
 ### Tray icon states

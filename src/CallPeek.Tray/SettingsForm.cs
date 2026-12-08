@@ -73,6 +73,7 @@ internal sealed class SettingsForm : Form
         AddRow(fields, "&Extension", _extension);
         AddRow(fields, "", NewHint("Each PC needs its own extension."));
         AddRow(fields, "&Password", _password);
+        AddRow(fields, "", NewHint("Leave empty if the extension has none."));
         var show = NewCheck("Show password");
         show.CheckedChanged += (_, _) => _password.UseSystemPasswordChar = !show.Checked;
         AddRow(fields, "", show);

@@ -39,6 +39,10 @@ public sealed class SipWatcher : IAsyncDisposable
     private int _registerCSeq;
     private int _nonceCount;
 
+    // Lifetime to ask for (raised if the PBX insists on more) and the one it last granted.
+    private int _requestedExpiry;
+    private int _grantedExpiry;
+
     // Call-IDs we are currently showing, so retransmitted INVITEs don't re-fire the UI.
     private readonly HashSet<string> _activeCalls = new(StringComparer.Ordinal);
     private readonly Lock _sync = new();
@@ -65,6 +69,7 @@ public sealed class SipWatcher : IAsyncDisposable
     public SipWatcher(WatcherConfig cfg, Action<string>? log = null)
     {
         _cfg = cfg;
+        _requestedExpiry = _grantedExpiry = cfg.RegisterExpirySeconds;
         _log = log ?? (_ => { });
     }
 
@@ -164,7 +169,7 @@ public sealed class SipWatcher : IAsyncDisposable
 
                 // Re-register a little before the PBX would expire us. A rejection waits just
                 // as long: hammering with bad credentials could get this PC banned.
-                int waitSeconds = Math.Max(30, _cfg.RegisterExpirySeconds - 30);
+                int waitSeconds = Math.Max(_grantedExpiry - 30, Math.Max(15, _grantedExpiry / 2));
                 await Task.Delay(TimeSpan.FromSeconds(waitSeconds), token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -225,7 +230,7 @@ public sealed class SipWatcher : IAsyncDisposable
         msg.Add("CSeq", $"{_registerCSeq} REGISTER");
         msg.Add("Contact", $"<sip:{_cfg.Extension}@{_localAddress}:{_localPort}>");
         // Expires 0 means de-register.
-        msg.Add("Expires", (_stopping ? 0 : _cfg.RegisterExpirySeconds).ToString());
+        msg.Add("Expires", (_stopping ? 0 : _requestedExpiry).ToString());
         msg.Add("User-Agent", "CallPeek/1.0");
         if (authorization is not null) msg.Add("Authorization", authorization);
         msg.Add("Content-Length", "0");
@@ -239,7 +244,11 @@ public sealed class SipWatcher : IAsyncDisposable
         {
             case 200:
                 _nonceCount = 0;
-                if (!_stopping) SetState(WatcherState.Registered);
+                if (!_stopping)
+                {
+                    _grantedExpiry = ParseGrantedExpiry(response) ?? _requestedExpiry;
+                    SetState(WatcherState.Registered);
+                }
                 _registerOutcome?.TrySetResult(true);
                 break;
 
@@ -251,6 +260,12 @@ public sealed class SipWatcher : IAsyncDisposable
                 if (header is null)
                 {
                     RegistrationRejected($"{response.StatusCode} without {headerName}");
+                    return;
+                }
+
+                if (_cfg.Password.Length == 0)
+                {
+                    RegistrationRejected($"The PBX asks for a password for extension {_cfg.Extension}");
                     return;
                 }
 
@@ -272,6 +287,15 @@ public sealed class SipWatcher : IAsyncDisposable
                 break;
             }
 
+            case 423 when !_stopping
+                          && int.TryParse(response.Get("Min-Expires"), out int minimum)
+                          && minimum > _requestedExpiry && minimum <= 86400:
+                // Interval Too Brief: ask again with the shortest lifetime it accepts.
+                _log($"PBX requires a registration of at least {minimum}s");
+                _requestedExpiry = minimum;
+                await SendRegisterAsync(null, token);
+                break;
+
             case 403:
                 RegistrationRejected("Wrong extension or password (403)");
                 break;
@@ -285,6 +309,24 @@ public sealed class SipWatcher : IAsyncDisposable
                     RegistrationRejected($"{response.StatusCode} {response.ReasonPhrase}");
                 break;
         }
+    }
+
+    /// <summary>The registrar may grant a different lifetime than we asked for.</summary>
+    private int? ParseGrantedExpiry(SipMessage response)
+    {
+        // Our own binding if several are listed, recognised by the port we bound.
+        foreach (var contact in response.GetAll("Contact").SelectMany(c => c.Split(',')))
+        {
+            if (!contact.Contains($"{_localAddress}:{_localPort}", StringComparison.Ordinal)) continue;
+            foreach (var parameter in contact.Split(';').Skip(1))
+            {
+                var pair = parameter.Split('=', 2, StringSplitOptions.TrimEntries);
+                if (pair.Length == 2 && pair[0].Equals("expires", StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(pair[1].Trim('"'), out int seconds) && seconds > 0)
+                    return seconds;
+            }
+        }
+        return int.TryParse(response.Get("Expires"), out int header) && header > 0 ? header : null;
     }
 
     private void RegistrationRejected(string reason)
